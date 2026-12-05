@@ -1,25 +1,27 @@
-using System.Collections;
-using System.Collections.Generic;
 using UnityEngine;
 
 public class Card : MonoBehaviour
 {
     public CardData cardData;
-    private SpriteRenderer spriteRenderer;
-    private Rigidbody2D rigid;
-    
-    void Awake()
+    private SpriteRenderer front;
+    private SpriteRenderer back;
+
+    private void Awake()
     {
-        rigid = GetComponent<Rigidbody2D>();
-        spriteRenderer = GetComponent<SpriteRenderer>();
+        front = transform.GetChild(0).GetComponent<SpriteRenderer>();
+        back = transform.GetChild(1).GetComponent<SpriteRenderer>();
+        cardData.cardImage = front.sprite;
     }
-    void Update()
-    {
-        cardData.cardImage = gameObject.transform.GetChild(0).gameObject.GetComponent<SpriteRenderer>().sprite;
-    }
+
     public void Initialize(CardData data)
     {
         cardData = data;
-        spriteRenderer.sprite = data.cardImage;
+        front.sprite = data.cardImage;
+    }
+
+    internal void SetFaceUp(bool faceUp)
+    {
+        front.enabled = faceUp;
+        back.enabled = !faceUp;
     }
 }

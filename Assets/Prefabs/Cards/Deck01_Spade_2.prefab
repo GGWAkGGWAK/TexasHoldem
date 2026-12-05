@@ -49,7 +49,7 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   cardData:
     cardShape: 0
-    cardNumber: 22
+    cardNumber: 2
     cardImage: {fileID: 0}
 --- !u!50 &6387371134031254269
 Rigidbody2D:

@@ -9,6 +9,31 @@ public class Pot
     public Player uncalledTo;
 }
 
+public sealed class PotSettlement
+{
+    internal readonly List<(string label, List<(string name, int chips)> awards, int amount)> Lines
+        = new List<(string, List<(string, int)>, int)>();
+    internal int PaidChips;
+
+    public override string ToString() => Format(chips => chips.ToString("N0"));
+
+    internal string Format(System.Func<int, string> amount)
+    {
+        var result = new System.Text.StringBuilder();
+        foreach (var line in Lines)
+        {
+            result.Append(line.label);
+            if (line.awards != null)
+                result.Append(string.Join(", ", line.awards.Select(award => $"{award.name} +{amount(award.chips)}")));
+            if (line.amount > 0)
+                result.Append($" ({amount(line.amount)} total)");
+            result.AppendLine();
+        }
+        result.AppendLine($"Total paid out: {amount(PaidChips)}");
+        return result.ToString();
+    }
+}
+
 public static class SidePot
 {
     /// <summary>
@@ -68,14 +93,14 @@ public static class SidePot
     }
 
     /// <summary>
-    /// 각 팟별로 승자를 뽑아 분배한다. (스플릿 시 균등 분배, 나머지는 첫 승자에게)
+    /// 각 팟을 별도로 정산하고, 동점의 잔여 칩은 버튼 왼쪽부터 지급한다.
     /// </summary>
-    public static string DistributeAllPots(List<Pot> pots, List<CardData> board5, out List<Player> paidWinners)
+    public static PotSettlement DistributeAllPots(List<Pot> pots, List<CardData> board5,
+        IReadOnlyList<Player> clockwiseFromButton, out List<Player> paidWinners)
     {
         paidWinners = new List<Player>();
-        int totalPaid = 0;
         int potNumber = 0;
-        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        var settlement = new PotSettlement();
 
         for (int i = 0; i < pots.Count; i++)
         {
@@ -85,17 +110,17 @@ public static class SidePot
             if (pot.uncalledTo != null)
             {
                 pot.uncalledTo.playerChip += pot.amount;
-                totalPaid += pot.amount;
-                sb.AppendLine($"Uncalled: {pot.uncalledTo.name} +{pot.amount:N0}");
+                settlement.PaidChips += pot.amount;
+                settlement.Lines.Add(("Uncalled: ", new List<(string, int)> { (pot.uncalledTo.name, pot.amount) }, 0));
                 continue;
             }
 
             string label = potNumber == 0 ? "Main pot" : $"Side pot {potNumber}";
             potNumber++;
-            var eligibles = pot.eligible?.Where(p => p != null && p.canPlay).ToList() ?? new List<Player>();
+            var eligibles = clockwiseFromButton.Where(p => p != null && p.canPlay && pot.eligible.Contains(p)).ToList();
             if (eligibles.Count == 0)
             {
-                sb.AppendLine($"[Pot {i}] No eligible players (amount={pot.amount:N0})");
+                settlement.Lines.Add(($"[Pot {i}] No eligible players", null, pot.amount));
                 Debug.LogWarning($"[SidePot] pot#{i} eligible=0 → 하우스에 귀속. amount={pot.amount}");
                 continue;
             }
@@ -104,7 +129,7 @@ public static class SidePot
             var winners = WinnerEvaluator.DecideWinners(eligibles, board5);
             if (winners.Count == 0)
             {
-                sb.AppendLine($"[Pot {i}] No winners (amount={pot.amount:N0})");
+                settlement.Lines.Add(($"[Pot {i}] No winners", null, pot.amount));
                 Debug.LogWarning($"[SidePot] pot#{i} winners=0 → 규칙상 처리 필요. amount={pot.amount}");
                 continue;
             }
@@ -112,27 +137,24 @@ public static class SidePot
             int share = pot.amount / winners.Count;
             int rem = pot.amount % winners.Count;
 
-            var payouts = new List<string>();
+            var payouts = new List<(string, int)>();
             for (int winnerIndex = 0; winnerIndex < winners.Count; winnerIndex++)
             {
                 var winner = winners[winnerIndex];
-                int payout = share + (winnerIndex == 0 ? rem : 0);
+                int payout = share + (winnerIndex < rem ? 1 : 0);
                 if (payout == 0) continue;
 
                 winner.playerChip += payout;
                 if (!paidWinners.Contains(winner))
                     paidWinners.Add(winner);
-                payouts.Add($"{winner.name} +{payout:N0}");
+                payouts.Add((winner.name, payout));
             }
 
-            totalPaid += pot.amount;
-            sb.AppendLine($"[{label}] {string.Join(", ", payouts)} ({pot.amount:N0} total)");
+            settlement.PaidChips += pot.amount;
+            settlement.Lines.Add(($"[{label}] ", payouts, pot.amount));
         }
 
-        sb.AppendLine($"Total paid out: {totalPaid:N0}");
-
-        // 문자열 반환
-        return sb.ToString();
+        return settlement;
     }
 
 }

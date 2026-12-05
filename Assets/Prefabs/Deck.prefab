@@ -45,6 +45,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: 
   deck: []
+  animateDealing: 1
   originalDeck:
   - {fileID: -5693638728150414873, guid: 5df7bb60bbb714418916a5b83049fe50, type: 3}
   - {fileID: 2020388816201639399, guid: 512d355e60dbc410d90b31b59294d4c8, type: 3}

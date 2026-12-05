@@ -41,10 +41,42 @@ public class GameManager : MonoBehaviour
     [Header("Flow")]
     private readonly Dictionary<Player, int> actedAtBet = new Dictionary<Player, int>();
     private HandState handState;
+    private readonly System.Random seedSource = new System.Random();
+    private Deck handDeck;
+    private bool simulationMode;
+    private PokerHandRecord handRecord;
+    internal System.Random StrategyRandom { get; private set; }
+    public PokerHandRecord LastHand { get; private set; }
     public float nextHandDelay = 3f;
 
     private DealerButton dealerButton;
+    private PokerTableAudio tableAudio;
+    private PotSettlement winnerSettlement;
+    private string winnerHeading;
     public bool CanStartHand => handState == HandState.Waiting;
+    public bool IsDealing => handDeck != null && handDeck.IsDealing;
+    public bool ShowBigBlinds { get; private set; }
+    public bool IsPracticeSession { get; private set; }
+    public HandStartMode StartMode { get; private set; }
+
+    public string FormatChips(int chips) => PokerBetSizing.Format(chips, bigBlind, ShowBigBlinds);
+
+    public void ToggleChipDisplay()
+    {
+        ShowBigBlinds = !ShowBigBlinds;
+        if (winnerText != null && winnerText.gameObject.activeSelf)
+            RefreshWinnerText();
+    }
+
+    public string ExportLastHandJson() => LastHand == null ? "" : JsonUtility.ToJson(LastHand, true);
+
+    public PokerHandRecord ReplayHandJson(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            throw new System.ArgumentException("A hand record is required.", nameof(json));
+
+        return ReplayHand(JsonUtility.FromJson<PokerHandRecord>(json));
+    }
 
     private IEnumerator Start()
     {
@@ -57,6 +89,7 @@ public class GameManager : MonoBehaviour
 
         var dbObj = GameObject.Find("DealerButton");
         if (dbObj != null) dealerButton = dbObj.GetComponent<DealerButton>();
+        tableAudio = GetComponent<PokerTableAudio>();
 
         // defaults
         smallBlind = 10000;
@@ -69,6 +102,12 @@ public class GameManager : MonoBehaviour
         BuildSeatOrder();
         BuildTurnOrderBySeats();
 
+        if (PokerSession.TryTake(out var setup))
+        {
+            StartPracticeSession(setup);
+            yield break;
+        }
+
         // 첫 핸드: 버튼을 10번 좌석에 "고정"(비어있어도 이동하지 않음)
         buttonIndex = Mathf.Clamp(9, 0, seatOrder.Count - 1);
         // SB/BB는 '플레이어가 있는 다음 좌석'으로 산정
@@ -76,12 +115,46 @@ public class GameManager : MonoBehaviour
         bbIndex = NextSeatWithPlayerFrom(sbIndex);
         TeleportDealerButton();
 
-        //BeginNewHand();
+    }
+
+    private void StartPracticeSession(PokerTableSetup setup)
+    {
+        if (setup.PlayerCount < PokerTableSetup.MinimumPlayers || setup.PlayerCount > PokerTableSetup.MaximumPlayers
+            || setup.PlayerCount > seatOrder.Count || turnOrder.Count != 0
+            || playerPrefab == null || playerPrefab.GetComponent<Player>() == null)
+        {
+            Debug.LogError("[GameManager] The selected practice table cannot be seated.");
+            return;
+        }
+
+        for (int i = 0; i < setup.PlayerCount; i++)
+        {
+            var seat = seatOrder[i];
+            var player = CreateNewPlayer(seat);
+            seat.isSeated = true;
+            if (i > 0) player.AddComponent<AIPlayer>();
+        }
+
+        IsPracticeSession = true;
+        StartMode = setup.Mode;
+        buttonIndex = seedSource.Next(setup.PlayerCount);
+        ResetPracticeStacks();
+        BeginNewHand();
+    }
+
+    private void ResetPracticeStacks()
+    {
+        int stack = bigBlind * PokerTableSetup.PracticeDepthBb;
+        foreach (var seat in seatOrder)
+        {
+            var player = GetPlayerAtSeat(seat);
+            if (player != null) player.playerChip = stack;
+        }
     }
 
     private void Update()
     {
-        if (potsText != null) potsText.text = "Pots: " + pots.ToString("N0");
+        if (potsText != null) potsText.text = FormatChips(pots);
     }
     
     // 새 플레이어 추가 메서드
@@ -184,6 +257,8 @@ public class GameManager : MonoBehaviour
 
     public void AddAIPlayerToSpecificSeat(int seatIndex, AIPersonality personality = AIPersonality.Normal)
     {
+        if (IsPracticeSession) return;
+
         if (seatIndex < 0 || seatIndex >= seatOrder.Count)
         {
             Debug.LogError($"❌ 잘못된 좌석 인덱스: {seatIndex}");
@@ -272,6 +347,8 @@ public class GameManager : MonoBehaviour
     // 빈 좌석 찾기
     private Seat FindEmptySeat()
     {
+        if (IsPracticeSession) return null;
+
         foreach (var seat in seatOrder)
         {
             if (seat != null && !seat.isSeated)
@@ -298,6 +375,7 @@ public class GameManager : MonoBehaviour
 
         // 플레이어 프리팹 인스턴스 생성
         GameObject newPlayerObj = Instantiate(playerPrefab, targetSeat.transform);
+        newPlayerObj.name = $"Seat {targetSeat.transform.GetSiblingIndex() + 1:00}";
 
         // 플레이어 컴포넌트 설정
         Player newPlayer = newPlayerObj.GetComponent<Player>();
@@ -354,7 +432,6 @@ public class GameManager : MonoBehaviour
 
         RemovePlayerFromSeat(player);
         RemovePlayerFromTurnOrder(player);
-        RecalculateIndicesAfterElimination();
     }
 
     /// 좌석에서 플레이어 제거
@@ -389,27 +466,6 @@ public class GameManager : MonoBehaviour
         }
     }
 
-    /// 제거 후 인덱스 재조정
-    private void RecalculateIndicesAfterElimination()
-    {
-        BuildSeatOrder();
-        BuildTurnOrderBySeats();
-
-        if (seatOrder.Count == 0 || turnOrder.Count == 0) return;
-
-        buttonIndex = Mathf.Clamp(buttonIndex, 0, seatOrder.Count - 1);
-
-        if (GetPlayerAtSeat(seatOrder[buttonIndex]) == null)
-        {
-            buttonIndex = FindFirstActivePlayerSeat();
-        }
-
-        if (turnOrder.Count >= 2)
-        {
-            sbIndex = NextSeatWithPlayerFrom(buttonIndex);
-            bbIndex = NextSeatWithPlayerFrom(sbIndex);
-        }
-    }
     // ========== 좌석/턴 ==========
     public void BuildSeatOrder()
     {
@@ -448,50 +504,28 @@ public class GameManager : MonoBehaviour
     // ========== 버튼 이동 ==========
     private void AdvanceButtonToNextPlayer()
     {
+        int nextButton = NextSeatWithPlayerFrom(buttonIndex, requireCanPlay: false);
+        if (nextButton < 0) return;
+
+        int nextSeat = NextSeatWithPlayerFrom(nextButton, requireCanPlay: false);
+        bool headsUp = nextSeat != nextButton && NextSeatWithPlayerFrom(nextSeat, requireCanPlay: false) == nextButton;
+        if (headsUp && bbIndex >= 0)
+        {
+            // Assign the next big blind first so a surviving big blind doesn't post twice.
+            int nextBigBlind = NextSeatWithPlayerFrom(bbIndex, requireCanPlay: false);
+            nextButton = NextSeatWithPlayerFrom(nextBigBlind, requireCanPlay: false);
+        }
+        buttonIndex = nextButton;
+    }
+
+    private int NextSeatWithPlayerFrom(int from, bool requireCanPlay = true)
+    {
         for (int offset = 1; offset <= seatOrder.Count; offset++)
         {
-            int next = (buttonIndex + offset) % seatOrder.Count;
-            var player = GetPlayerAtSeat(seatOrder[next]);
-            if (player != null && player.playerChip > 0)
-            {
-                buttonIndex = next;
-                return;
-            }
-        }
-    }
-
-    private int FindFirstActivePlayerSeat()
-    {
-        for (int i = 0; i < seatOrder.Count; i++)
-        {
-            var player = GetPlayerAtSeat(seatOrder[i]);
-            if (player != null && player.canPlay && player.playerChip > 0)
-                return i;
-        }
-        return 0; // fallback
-    }
-
-    private int NextSeatWithPlayerFrom(int from)
-    {
-        if (seatOrder.Count == 0) return -1;
-
-        int tries = 0;
-        int idx = (from + 1) % seatOrder.Count;
-
-        while (tries < seatOrder.Count)
-        {
-            if (idx >= 0 && idx < seatOrder.Count)
-            {
-                var seat = seatOrder[idx];
-                var player = GetPlayerAtSeat(seat);
-
-                // 게임 진행용: canPlay 체크
-                if (player != null && player.canPlay && player.playerChip > 0)
-                    return idx;
-            }
-
-            idx = (idx + 1) % seatOrder.Count;
-            tries++;
+            int index = (from + offset) % seatOrder.Count;
+            var player = GetPlayerAtSeat(seatOrder[index]);
+            if (player != null && player.playerChip > 0 && (!requireCanPlay || player.canPlay))
+                return index;
         }
         return -1;
     }
@@ -506,21 +540,16 @@ public class GameManager : MonoBehaviour
             dealerButton.TeleportTo(player.transform);
         }
     }
-    private void MoveDealerButton()
-    {
-        if (dealerButton == null) return;
-
-        var player = (buttonIndex >= 0 && buttonIndex < seatOrder.Count) ? GetPlayerAtSeat(seatOrder[buttonIndex]) : null;
-        if (player != null && player.gameObject != null)
-        {
-            dealerButton.MoveTo(player.transform);
-        }
-    }
     // ========== 새 핸드 ==========
     public void BeginNewHand()
     {
         if (!CanStartHand) return;
 
+        StartHand(seedSource.Next(), seedSource.Next());
+    }
+
+    private void StartHand(int deckSeed, int strategySeed)
+    {
         var deck = FindObjectOfType<Deck>();
         if (deck == null) return;
 
@@ -529,10 +558,11 @@ public class GameManager : MonoBehaviour
         BuildTurnOrderBySeats();
 
         // 디버그: 현재 상태 출력
-        Debug.Log($"[BeginNewHand] seatOrder.Count: {seatOrder?.Count ?? 0}, turnOrder.Count: {turnOrder?.Count ?? 0}");
+        if (!simulationMode)
+            Debug.Log($"[BeginNewHand] Players: {turnOrder.Count}");
 
         // 최소 플레이어 수 체크
-        if (turnOrder == null || turnOrder.Count < 2)
+        if (turnOrder.Count == 0)
         {
             Debug.LogError($"[BeginNewHand] ❌ 게임을 시작할 수 없습니다! 플레이어 수: {turnOrder?.Count ?? 0}");
             return;
@@ -547,14 +577,13 @@ public class GameManager : MonoBehaviour
             var p = turnOrder[i];
             if (p == null) continue;
 
-            bool oldCanPlay = p.canPlay;
             p.isMyTurn = false;
             p.canPlay = (p.playerChip > 0);
             p.isAllIn = false;
             p.contributedThisHand = 0;
             p.contributedThisRound = 0;
-
-            Debug.Log($"[BeginNewHand] {p.name}: chips={p.playerChip}, canPlay={oldCanPlay}→{p.canPlay}");
+            p.HoleCards.Clear();
+            p.RangePressure = 0;
 
             if (p.playerChip > 0)
             {
@@ -575,55 +604,69 @@ public class GameManager : MonoBehaviour
             return;
         }
 
-        var order = BuildPreflopDealingOrder();
-        if (order.Count != playersWithChips || !deck.CanDealHand(order.Count))
+        if (!deck.CanDealHand(playersWithChips, out string deckError))
         {
-            Debug.LogError("[BeginNewHand] 좌석이나 덱이 준비되지 않았습니다.");
+            Debug.LogError($"[BeginNewHand] {deckError}");
             return;
         }
 
         handState = HandState.Playing;
-        HideWinnersUI();
+        if (!simulationMode) HideWinnersUI();
         pots = 0;
         beforeBettingChip = 0;
-        currentStreet = Street.Preflop;
+        currentStreet = StartMode == HandStartMode.Flop ? Street.Flop : Street.Preflop;
         buttonIndex = Mathf.Clamp(buttonIndex, 0, seatOrder.Count - 1);
-        if (playersWithChips == 2 && !IsActiveSeat(buttonIndex))
+        if (!IsActiveSeat(buttonIndex))
             buttonIndex = NextSeatWithPlayerFrom(buttonIndex);
 
         sbIndex = playersWithChips == 2 ? buttonIndex : NextSeatWithPlayerFrom(buttonIndex);
         bbIndex = NextSeatWithPlayerFrom(sbIndex);
-        TeleportDealerButton();
+        if (!simulationMode) TeleportDealerButton();
 
-        deck.PrepareForHand();
-        PostBlinds();
+        handDeck = deck;
+        StrategyRandom = new System.Random(strategySeed);
+        handRecord = new PokerHandRecord
+        {
+            deckSeed = deckSeed,
+            strategySeed = strategySeed,
+            startMode = StartMode,
+            buttonSeat = buttonIndex,
+            smallBlind = smallBlind,
+            bigBlind = bigBlind,
+            seats = CaptureSeats()
+        };
+        deck.PrepareForHand(deckSeed, !simulationMode, tableAudio);
+        var order = BuildPreflopDealingOrder(playersWithChips == 2 ? bbIndex : sbIndex);
+        if (StartMode == HandStartMode.Flop)
+        {
+            foreach (var player in turnOrder)
+                if (player != null && player.canPlay) PostBlind(player, bigBlind);
+        }
+        else
+            PostBlinds();
+
         deck.PreflopDealInOrder(order);
 
-        int utgSeatIdx = FirstToActPreflopSeatIndex();
-        int utgTurnIdx = TurnIndexFromSeatIndex(utgSeatIdx);
-        StartBettingRound(utgTurnIdx);
+        if (StartMode == HandStartMode.Flop)
+        {
+            deck.Plop();
+            StartNextBettingRound();
+        }
+        else
+        {
+            StartBettingRound(TurnIndexFromSeatIndex(FirstToActPreflopSeatIndex()));
+        }
     }
 
-    private List<Seat> BuildPreflopDealingOrder()
+    private List<Seat> BuildPreflopDealingOrder(int firstSeat)
     {
         var order = new List<Seat>();
 
-        // turnOrder 순서대로 칩 있는 플레이어만 추가
-        for (int i = 0; i < turnOrder.Count; i++)
+        for (int offset = 0; offset < seatOrder.Count; offset++)
         {
-            var player = turnOrder[i];
-            if (player != null && player.canPlay)
-            {
-                // 해당 플레이어의 좌석 찾기
-                for (int seatIdx = 0; seatIdx < seatOrder.Count; seatIdx++)
-                {
-                    if (GetPlayerAtSeat(seatOrder[seatIdx]) == player)
-                    {
-                        order.Add(seatOrder[seatIdx]);
-                        break;
-                    }
-                }
-            }
+            var seat = seatOrder[(firstSeat + offset) % seatOrder.Count];
+            var player = GetPlayerAtSeat(seat);
+            if (player != null && player.canPlay) order.Add(seat);
         }
         return order;
     }
@@ -689,7 +732,8 @@ public class GameManager : MonoBehaviour
     public bool CanIncreaseBet(Player player)
     {
         return player.playerChip > GetCallCost(player)
-            && PlayersWithChipsCount() > 1
+            && turnOrder.Any(opponent => opponent != null && opponent != player && opponent.canPlay
+                && opponent.playerChip > 0 && opponent.contributedThisRound + opponent.playerChip > beforeBettingChip)
             && (!actedAtBet.TryGetValue(player, out int lastBet)
                 || beforeBettingChip - lastBet >= MinimumRaiseIncrement);
     }
@@ -701,7 +745,10 @@ public class GameManager : MonoBehaviour
             beforeBettingChip = 0;
             foreach (var player in turnOrder)
                 if (player != null)
+                {
                     player.contributedThisRound = 0;
+                    player.RangePressure *= 0.65f;
+                }
         }
 
         beforeRaiseChip = bigBlind;
@@ -731,11 +778,22 @@ public class GameManager : MonoBehaviour
         return cnt;
     }
 
-    public void RegisterAction(Player actor)
+    internal void RegisterAction(Player actor, ActionType action, int paid)
     {
+        if (!simulationMode) tableAudio?.PlayAction(action);
         int increase = actor.contributedThisRound - beforeBettingChip;
+        handRecord.actions.Add(new PokerActionRecord
+        {
+            seat = seatOrder.IndexOf(actor.GetComponentInParent<Seat>()),
+            street = currentStreet,
+            action = action,
+            paid = paid,
+            committed = actor.contributedThisRound
+        });
         if (increase > 0)
         {
+            float potAfterCall = Mathf.Max(bigBlind, pots - increase);
+            actor.RangePressure = Mathf.Max(actor.RangePressure, Mathf.Clamp01(increase / potAfterCall));
             if (increase >= MinimumRaiseIncrement)
                 beforeRaiseChip = increase;
             beforeBettingChip = actor.contributedThisRound;
@@ -775,6 +833,7 @@ public class GameManager : MonoBehaviour
             {
                 currentIndex = index;
                 player.isMyTurn = true;
+                UpdateHoleCardVisibility(player);
                 return;
             }
         }
@@ -818,7 +877,7 @@ public class GameManager : MonoBehaviour
     // ========== 스트리트 전환 ==========
     public void AdvanceStreet()
     {
-        var deck = FindObjectOfType<Deck>();
+        var deck = handDeck;
 
         if (PlayersWithChipsCount() <= 1)
         {
@@ -881,11 +940,21 @@ public class GameManager : MonoBehaviour
             case Street.River:
                 break;
         }
+        if (IsDealing)
+            StartCoroutine(ResolveAfterDealing());
+        else
+            ResolveShowdown();
+    }
+
+    private IEnumerator ResolveAfterDealing()
+    {
+        while (IsDealing) yield return null;
         ResolveShowdown();
     }
 
     private void StartNextBettingRound()
     {
+        // The first live seat left of the button acts first; heads-up this is the BB.
         int firstIdx = TurnIndexFromSeatIndex(NextSeatWithPlayerFrom(buttonIndex));
         StartBettingRound(firstIdx);
     }
@@ -895,14 +964,13 @@ public class GameManager : MonoBehaviour
     {
         if (handState != HandState.Playing) return;
 
-        var deck = FindObjectOfType<Deck>();
-        List<CardData> board5 = deck.GetBoardCardData();
+        List<CardData> board5 = handDeck.GetBoardCardData();
         handState = HandState.BetweenHands;
         currentStreet = Street.Showdown;
         currentIndex = -1;
 
         if (board5.Count != 5 || turnOrder.Any(p => p != null && p.canPlay
-            && p.GetComponentsInChildren<Card>().Length != 2))
+            && p.HoleCards.Count != 2))
         {
             foreach (var player in turnOrder)
                 if (player != null)
@@ -910,20 +978,22 @@ public class GameManager : MonoBehaviour
 
             pots = 0;
             Debug.LogError("[GameManager] 카드가 부족해 핸드를 무효 처리하고 칩을 반환했습니다.");
-            ShowWinnersUI(new List<Player>(), "\nHand voided. Chips returned.");
-            StartCoroutine(Co_NextHandAfterDelay(nextHandDelay));
+            CompleteHand(new List<Player>(), "\nHand voided. Chips returned.", true);
             return;
         }
 
         var allPots = SidePot.BuildPots(turnOrder);
-        string potsSummary = SidePot.DistributeAllPots(allPots, board5, out var winners);
+        var clockwise = new List<Player>(turnOrder.Count);
+        for (int offset = 1; offset <= seatOrder.Count; offset++)
+        {
+            var player = GetPlayerAtSeat(seatOrder[(buttonIndex + offset) % seatOrder.Count]);
+            if (player != null && turnOrder.Contains(player))
+                clockwise.Add(player);
+        }
+        var settlement = SidePot.DistributeAllPots(allPots, board5, clockwise, out var winners);
         pots = 0;
-        ShowWinnersUI(winners, "\n" + potsSummary);
-
-        // 🆕 아웃된 플레이어 처리 추가
-        ProcessEliminatedPlayers();
-
-        StartCoroutine(Co_NextHandAfterDelay(nextHandDelay));
+        if (!simulationMode) handDeck.UpdateHoleCardVisibility(null, true);
+        CompleteHand(winners, "", settlement: settlement);
     }
 
     private void WinByAllFold()
@@ -938,19 +1008,220 @@ public class GameManager : MonoBehaviour
 
         if (alive.Count == 1)
         {
+            var settlement = new PotSettlement { PaidChips = pots };
+            settlement.Lines.Add(("Pot: ", new List<(string, int)> { (alive[0].name, pots) }, 0));
             alive[0].playerChip += pots;
             this.pots = 0;
-            ShowWinnersUI(new List<Player> { alive[0] }, " (All Fold)");
+            CompleteHand(alive, " (All Fold)", settlement: settlement);
         }
         else
         {
-            ShowWinnersUI(new List<Player>(), "");
+            CompleteHand(new List<Player>(), "", true);
         }
+    }
 
-        // 🆕 아웃된 플레이어 처리 추가
-        ProcessEliminatedPlayers();
+    private void UpdateHoleCardVisibility(Player actor)
+    {
+        if (simulationMode) return;
 
+        Player viewer = null;
+        foreach (var player in turnOrder)
+        {
+            if (player == null || !IsHuman(player)) continue;
+            if (viewer != null)
+            {
+                viewer = IsHuman(actor) ? actor : null;
+                break;
+            }
+            viewer = player;
+        }
+        handDeck.UpdateHoleCardVisibility(viewer, false);
+    }
+
+    private static bool IsHuman(Player player)
+    {
+        var ai = player.GetComponent<AIPlayer>();
+        return ai == null || !ai.isActiveAndEnabled;
+    }
+
+    private PokerSeatRecord[] CaptureSeats()
+    {
+        var seats = new List<PokerSeatRecord>();
+        for (int i = 0; i < seatOrder.Count; i++)
+        {
+            var player = GetPlayerAtSeat(seatOrder[i]);
+            if (player != null)
+                seats.Add(new PokerSeatRecord { seat = i, initialChips = player.playerChip });
+        }
+        return seats.ToArray();
+    }
+
+    private void CompleteHand(List<Player> winners, string summary, bool voided = false, PotSettlement settlement = null)
+    {
+        foreach (var seat in handRecord.seats)
+            seat.finalChips = GetPlayerAtSeat(seatOrder[seat.seat]).playerChip;
+        handRecord.board = handDeck.GetBoardCardData().ConvertAll(c => $"{c.cardShape}:{c.cardNumber}").ToArray();
+        handRecord.voided = voided;
+        LastHand = handRecord;
+
+        if (simulationMode) return;
+        if (!voided) tableAudio?.PlayAward();
+        ShowWinnersUI(winners, summary, settlement);
+        if (!IsPracticeSession) ProcessEliminatedPlayers();
         StartCoroutine(Co_NextHandAfterDelay(nextHandDelay));
+    }
+
+    public PokerHandRecord[] SimulateHands(int count, int seed, bool useAi = false)
+    {
+        if (count <= 0) throw new System.ArgumentOutOfRangeException(nameof(count));
+
+        return WithSimulationTable(initialSeats =>
+        {
+            var random = new System.Random(seed);
+            var hands = new PokerHandRecord[count];
+            var funded = initialSeats.Where(seat => seat.initialChips > 0).ToArray();
+            for (int i = 0; i < count; i++)
+            {
+                RestoreStacks(initialSeats);
+                buttonIndex = funded[i % funded.Length].seat;
+                StartHand(random.Next(), random.Next());
+                for (int action = 0; handState == HandState.Playing; action++)
+                {
+                    if (action >= 512) throw new System.InvalidOperationException("Hand exceeded 512 actions.");
+                    var actor = turnOrder[currentIndex];
+                    int recordedActions = handRecord.actions.Count;
+                    var bot = useAi ? actor.GetComponent<AIPlayer>() : null;
+                    if (bot != null)
+                        bot.PlaySimulationTurn(this, handDeck);
+                    else
+                        PlayBaselineTurn(actor);
+                    if (handRecord.actions.Count != recordedActions + 1)
+                        throw new System.InvalidOperationException("Simulation action was not accepted.");
+                }
+                hands[i] = CheckedSimulationResult(initialSeats);
+            }
+            return hands;
+        });
+    }
+
+    public PokerHandRecord ReplayHand(PokerHandRecord record)
+    {
+        if (record == null) throw new System.ArgumentNullException(nameof(record));
+        if (record.seats == null || record.actions == null || record.voided
+            || record.smallBlind <= 0 || record.bigBlind < record.smallBlind
+            || (record.startMode != HandStartMode.Preflop && record.startMode != HandStartMode.Flop))
+            throw new System.ArgumentException("The hand record is incomplete or invalid.", nameof(record));
+
+        return WithSimulationTable(initialSeats =>
+        {
+            if (!initialSeats.Select(seat => seat.seat).SequenceEqual(record.seats.Select(seat => seat.seat)))
+                throw new System.InvalidOperationException("Replay requires the same occupied seats.");
+
+            RestoreStacks(record.seats);
+            buttonIndex = record.buttonSeat;
+            smallBlind = record.smallBlind;
+            bigBlind = record.bigBlind;
+            StartMode = record.startMode;
+            StartHand(record.deckSeed, record.strategySeed);
+            foreach (var action in record.actions)
+            {
+                var actor = GetPlayerAtSeat(seatOrder[action.seat]);
+                if (handState != HandState.Playing || !actor.isMyTurn || currentStreet != action.street)
+                    throw new System.InvalidOperationException("Recorded action does not match the current turn.");
+
+                switch (action.action)
+                {
+                    case ActionType.Fold: actor.Fold(); break;
+                    case ActionType.Check: actor.Check(); break;
+                    case ActionType.Call: actor.Call(); break;
+                    case ActionType.Bet:
+                    case ActionType.Raise: actor.Raise(action.committed); break;
+                    case ActionType.AllIn: actor.Allin(); break;
+                }
+            }
+
+            var result = CheckedSimulationResult(record.seats);
+            if (JsonUtility.ToJson(result) != JsonUtility.ToJson(record))
+                throw new System.InvalidOperationException("Replay diverged from the recorded hand.");
+            return result;
+        });
+    }
+
+    private T WithSimulationTable<T>(System.Func<PokerSeatRecord[], T> run)
+    {
+        if (!CanStartHand || LastHand != null)
+            throw new System.InvalidOperationException("Load a fresh table before running a simulation.");
+
+        BuildSeatOrder();
+        BuildTurnOrderBySeats();
+        var seats = CaptureSeats();
+        if (seats.Count(seat => seat.initialChips > 0) < 2)
+            throw new System.InvalidOperationException("At least two funded seats are required.");
+
+        int initialButton = buttonIndex, initialSb = sbIndex, initialBb = bbIndex;
+        int initialSmallBlind = smallBlind, initialBigBlind = bigBlind;
+        HandStartMode initialMode = StartMode;
+        simulationMode = true;
+        try
+        {
+            return run(seats);
+        }
+        finally
+        {
+            RestoreStacks(seats);
+            foreach (var player in turnOrder)
+            {
+                player.isMyTurn = false;
+                player.canPlay = player.playerChip > 0;
+                player.isAllIn = false;
+                player.contributedThisHand = player.contributedThisRound = 0;
+                player.HoleCards.Clear();
+                player.RangePressure = 0;
+            }
+            buttonIndex = initialButton;
+            sbIndex = initialSb;
+            bbIndex = initialBb;
+            smallBlind = initialSmallBlind;
+            bigBlind = initialBigBlind;
+            StartMode = initialMode;
+            currentIndex = -1;
+            currentStreet = Street.Preflop;
+            beforeBettingChip = beforeRaiseChip = pots = 0;
+            actedAtBet.Clear();
+            LastHand = handRecord = null;
+            handState = HandState.Waiting;
+            simulationMode = false;
+        }
+    }
+
+    private void RestoreStacks(PokerSeatRecord[] seats)
+    {
+        foreach (var seat in seats)
+            GetPlayerAtSeat(seatOrder[seat.seat]).playerChip = seat.initialChips;
+    }
+
+    private PokerHandRecord CheckedSimulationResult(PokerSeatRecord[] seats)
+    {
+        if (handState != HandState.BetweenHands || LastHand == null || LastHand.voided || pots != 0
+            || seats.Sum(seat => (long)seat.initialChips) != LastHand.seats.Sum(seat => (long)seat.finalChips))
+            throw new System.InvalidOperationException(
+                $"Hand failed validation. Deck seed {handRecord?.deckSeed}, strategy seed {handRecord?.strategySeed}.");
+        return LastHand;
+    }
+
+    private void PlayBaselineTurn(Player actor)
+    {
+        double roll = StrategyRandom.NextDouble();
+        int call = GetCallCost(actor);
+        if (CanIncreaseBet(actor) && roll < 0.14)
+        {
+            int max = actor.contributedThisRound + actor.playerChip;
+            actor.Raise(roll < 0.02 ? max : Mathf.Min(max, MinimumRaiseTo));
+        }
+        else if (call > 0 && roll < 0.26)
+            actor.Fold();
+        else
+            actor.Call();
     }
 
     private IEnumerator Co_NextHandAfterDelay(float sec)
@@ -958,24 +1229,27 @@ public class GameManager : MonoBehaviour
         yield return new WaitForSeconds(sec);
 
         BuildSeatOrder();
+        if (IsPracticeSession) ResetPracticeStacks();
         AdvanceButtonToNextPlayer();
-        MoveDealerButton();
-
-        HideWinnersUI();
-
-        yield return new WaitForSeconds(0.5f);
         handState = HandState.Waiting;
         BeginNewHand();
     }
 
     // ========== WinnerText ==========
-    private void ShowWinnersUI(List<Player> winners, string suffix)
+    private void ShowWinnersUI(List<Player> winners, string suffix, PotSettlement settlement = null)
     {
         if (winnerText == null) return;
 
         string names = string.Join(", ", winners.ConvertAll(w => w.name));
-        winnerText.text = (winners.Count == 0 ? "No Winner" : $"🏆 {names}") + suffix;
+        winnerHeading = (winners.Count == 0 ? "No Winner" : names) + suffix;
+        winnerSettlement = settlement;
+        RefreshWinnerText();
         winnerText.gameObject.SetActive(true);
+    }
+
+    private void RefreshWinnerText()
+    {
+        winnerText.text = winnerHeading + (winnerSettlement == null ? "" : "\n" + winnerSettlement.Format(FormatChips));
     }
 
     private void HideWinnersUI()

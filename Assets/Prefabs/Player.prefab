@@ -51,7 +51,3 @@ MonoBehaviour:
   contributedThisHand: 0
   contributedThisRound: 0
   gm: {fileID: 0}
-  deck: {fileID: 0}
-  raiseSlider: {fileID: 0}
-  raiseValueText: {fileID: 0}
-  raisePanel: {fileID: 0}

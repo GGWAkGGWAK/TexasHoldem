@@ -14,6 +14,7 @@ public class AIPlayer : MonoBehaviour
 {
     public AIPersonality personality = AIPersonality.Normal;
     public float actionDelay = 1.5f;
+    public bool useActionRanges = true;
 
     private const int EquitySamples = 160;
     private Player playerComponent;
@@ -44,7 +45,7 @@ public class AIPlayer : MonoBehaviour
 
     private void Update()
     {
-        if (playerComponent != null && playerComponent.isMyTurn && actionCoroutine == null)
+        if (playerComponent != null && playerComponent.isMyTurn && !gm.IsDealing && actionCoroutine == null)
             actionCoroutine = StartCoroutine(Co_PerformAction());
     }
 
@@ -52,7 +53,7 @@ public class AIPlayer : MonoBehaviour
     {
         yield return new WaitForSeconds(actionDelay);
 
-        if (playerComponent.isMyTurn && playerComponent.canPlay && playerComponent.playerChip > 0)
+        if (playerComponent.isMyTurn && !gm.IsDealing && playerComponent.canPlay && playerComponent.playerChip > 0)
             ExecuteAction();
 
         actionCoroutine = null;
@@ -61,15 +62,12 @@ public class AIPlayer : MonoBehaviour
     private void ExecuteAction()
     {
         int callCost = Mathf.Min(gm.GetCallCost(playerComponent), playerComponent.playerChip);
-        var cards = playerComponent.GetComponentsInChildren<Card>();
+        var hole = playerComponent.HoleCards;
         var board = deck.GetBoardCardData();
 
         AIAction action = new AIAction(callCost == 0 ? ActionType.Check : ActionType.Fold, 0);
-        if (cards.Length == 2)
-        {
-            var hole = new List<CardData> { cards[0].cardData, cards[1].cardData };
+        if (hole.Count == 2)
             action = DecideAction(hole, board, callCost);
-        }
 
         switch (action.actionType)
         {
@@ -79,6 +77,13 @@ public class AIPlayer : MonoBehaviour
             case ActionType.Bet:
             case ActionType.Raise: playerComponent.Raise(action.amount); break;
         }
+    }
+
+    internal void PlaySimulationTurn(GameManager game, Deck handDeck)
+    {
+        gm = game;
+        deck = handDeck;
+        ExecuteAction();
     }
 
     private AIAction DecideAction(List<CardData> hole, List<CardData> board, int callCost)
@@ -110,7 +115,9 @@ public class AIPlayer : MonoBehaviour
         int ownRaiseTo = playerComponent.contributedThisRound + playerComponent.playerChip;
         effectiveRaiseTo = Mathf.Min(effectiveRaiseTo, ownRaiseTo);
         bool canRaise = gm.CanIncreaseBet(playerComponent) && effectiveRaiseTo > gm.beforeBettingChip;
-        var raisedPreflop = opponents.ConvertAll(p => preflop && p.contributedThisRound > gm.bigBlind);
+        var rangePressure = opponents.ConvertAll(p => preflop
+            ? (p.RangePressure > 0 ? 1f : 0f)
+            : (useActionRanges ? p.RangePressure : 0f));
         var callPots = new List<(int amount, int opponentMask)>();
         int guaranteedReturn = 0;
         int contestedChips = 0;
@@ -141,11 +148,12 @@ public class AIPlayer : MonoBehaviour
             }
         }
 
-        float equity = EstimateEquity(hole, board, raisedPreflop, callPots, out float expectedContestedReturn);
+        var random = new System.Random(gm.StrategyRandom.Next());
+        float roll = (float)random.NextDouble();
+        float equity = EstimateEquity(hole, board, rangePressure, callPots, random, out float expectedContestedReturn);
         float callEquity = expectedContestedReturn / Mathf.Max(1, contestedChips);
         float potOdds = Mathf.Max(0, callCost - guaranteedReturn) / (float)Mathf.Max(1, contestedChips);
         bool multiway = opponents.Count > 1;
-        float roll = Random.value;
 
         if (preflop)
         {
@@ -200,8 +208,8 @@ public class AIPlayer : MonoBehaviour
         float adjustedEquity = callEquity;
         if (facingBet)
         {
-            float rangeDiscount = 0.06f + 0.15f * potOdds;
-            adjustedEquity *= 1f - rangeDiscount;
+            if (!useActionRanges)
+                adjustedEquity *= 1f - (0.06f + 0.15f * potOdds);
             if (!river && callCost < playerComponent.playerChip && !inPosition)
                 adjustedEquity *= 0.88f;
         }
@@ -229,8 +237,8 @@ public class AIPlayer : MonoBehaviour
         return roll < callFrequency ? new AIAction(ActionType.Call, callCost) : new AIAction(ActionType.Fold, 0);
     }
 
-    private static float EstimateEquity(List<CardData> hole, List<CardData> board, List<bool> raisedPreflop,
-        List<(int amount, int opponentMask)> callPots, out float expectedContestedReturn)
+    private static float EstimateEquity(List<CardData> hole, List<CardData> board, List<float> rangePressure,
+        List<(int amount, int opponentMask)> callPots, System.Random random, out float expectedContestedReturn)
     {
         var unseen = new List<CardData>(52);
         for (int suit = 0; suit < 4; suit++)
@@ -248,35 +256,37 @@ public class AIPlayer : MonoBehaviour
         var runout = new List<CardData>(5);
         var opponentHole = new List<CardData> { default, default };
         var sample = new CardData[unseen.Count];
+        HandValue boardValue = board.Count == 5 ? HandEvaluator.Evaluate5(board) : default;
         for (int trial = 0; trial < EquitySamples; trial++)
         {
             unseen.CopyTo(sample);
             int drawn = 0;
-            foreach (bool raised in raisedPreflop)
+            foreach (float pressure in rangePressure)
             {
                 int first = drawn;
-                DrawCard(sample, ref drawn);
-                DrawCard(sample, ref drawn);
+                opponentHole[0] = DrawCard(sample, ref drawn, random);
+                opponentHole[1] = DrawCard(sample, ref drawn, random);
 
-                // Mix in one redraw of weak hands for opponents who raised preflop.
-                if (raised && PreflopScore(sample[first], sample[first + 1]) < 0.55f)
+                // Keep bluffs in the range while sampling fewer weak combinations after aggressive actions.
+                if (pressure > 0 && random.NextDouble() < pressure
+                    && IsWeakRangeSample(opponentHole, board, boardValue))
                 {
                     drawn = first;
-                    DrawCard(sample, ref drawn);
-                    DrawCard(sample, ref drawn);
+                    DrawCard(sample, ref drawn, random);
+                    DrawCard(sample, ref drawn, random);
                 }
             }
 
             runout.Clear();
             runout.AddRange(board);
             while (runout.Count < 5)
-                runout.Add(DrawCard(sample, ref drawn));
+                runout.Add(DrawCard(sample, ref drawn, random));
 
             HandValue hero = HandEvaluator.EvaluateBestFromHoleAndBoard(hole, runout);
             int betterMask = 0;
             int tiedMask = 0;
             int tied = 1;
-            for (int index = 0; index < raisedPreflop.Count; index++)
+            for (int index = 0; index < rangePressure.Count; index++)
             {
                 opponentHole[0] = sample[index * 2];
                 opponentHole[1] = sample[index * 2 + 1];
@@ -312,9 +322,23 @@ public class AIPlayer : MonoBehaviour
         return shares / EquitySamples;
     }
 
-    private static CardData DrawCard(CardData[] cards, ref int drawn)
+    private static bool IsWeakRangeSample(List<CardData> hole, List<CardData> board, HandValue boardValue)
     {
-        int index = Random.Range(drawn, cards.Length);
+        if (board.Count == 0) return PreflopScore(hole[0], hole[1]) < 0.55f;
+
+        var hand = HandEvaluator.EvaluateBestFromHoleAndBoard(hole, board);
+        if (board.Count == 5) return hand.Category <= HandCategory.OnePair
+            || HandEvaluator.CompareHands(hand, boardValue) <= 0;
+
+        if (hand.Category != HandCategory.OnePair) return hand.Category < HandCategory.OnePair;
+
+        int pairRank = hand.Tiebreakers[0];
+        return hole[0].cardNumber != pairRank && hole[1].cardNumber != pairRank;
+    }
+
+    private static CardData DrawCard(CardData[] cards, ref int drawn, System.Random random)
+    {
+        int index = random.Next(drawn, cards.Length);
         CardData selected = cards[index];
         cards[index] = cards[drawn];
         cards[drawn++] = selected;

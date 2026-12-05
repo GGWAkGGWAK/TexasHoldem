@@ -34,6 +34,8 @@ public struct HandValue
 
 public static class HandEvaluator
 {
+    internal static HandValue Evaluate5(List<CardData> cards) => EvaluateSimple(cards);
+
     /// <summary>
     /// 홀카드 2장 + 보드 카드로 최고의 손을 평가
     /// 보드 카드 수에 상관없이 자동으로 처리
