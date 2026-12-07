@@ -341,6 +341,36 @@ public class WooJinSceneTests
     }
 
     [Test]
+    public void PreflopChartsUseSeatRelativeToButtonEvenAfterAFold()
+    {
+        var players = AddSeats(9);
+        SetField(game, "buttonIndex", 0);
+        foreach (var player in players) SetField(player, "playerChip", 2000000);
+        start.onClick.Invoke();
+
+        var position = game.GetType().GetMethod("PreflopChartPosition", BindingFlags.Instance | BindingFlags.NonPublic);
+        var expected = new[] { 0, -1, -1, 6, 5, 4, 3, 2, 1 };
+        Assert.That(players.Select(player => position.Invoke(game, new object[] { player })), Is.EqualTo(expected));
+
+        var charts = game.GetType().Assembly.GetType("PreflopCharts");
+        var lookup = charts.GetMethod("HandAt", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.That(lookup.Invoke(null, new[] { (object)3, MakeCard(0, 14), MakeCard(0, 5) }), Is.Not.EqualTo('.'));
+        Assert.That(lookup.Invoke(null, new[] { (object)3, MakeCard(0, 14), MakeCard(1, 5) }), Is.EqualTo('.'));
+
+        Invoke(players[3], "Fold");
+        Assert.That(position.Invoke(game, new object[] { players[6] }), Is.EqualTo(3));
+
+        var spot = game.GetType().GetMethod("TryGetChartSpot", BindingFlags.Instance | BindingFlags.NonPublic);
+        var args = new object[] { players[4], null, 0 };
+        Assert.That(spot.Invoke(game, args), Is.True);
+        Invoke(players[4], "Raise", 60000);
+        Invoke(players[5], "Raise", 180000);
+        Assert.That(spot.Invoke(game, args), Is.True);
+        Assert.That(args[1], Is.EqualTo(players[5]));
+        Assert.That(args[2], Is.EqualTo(60000));
+    }
+
+    [Test]
     public void CumulativeShortAllInsReopenOnlyAfterFullIncrement()
     {
         var players = AddSeats(5);

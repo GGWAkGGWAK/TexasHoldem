@@ -710,6 +710,52 @@ public class GameManager : MonoBehaviour
 
     public int MinimumRaiseIncrement => Mathf.Max(bigBlind, beforeRaiseChip);
     public int MinimumRaiseTo => beforeBettingChip + MinimumRaiseIncrement;
+
+    internal int PreflopChartPosition(Player player)
+    {
+        if (handRecord == null) return -1;
+
+        int seat = seatOrder.IndexOf(player.GetComponentInParent<Seat>());
+        if (seat == sbIndex || seat == bbIndex) return -1;
+
+        var fundedSeats = handRecord.seats.Where(entry => entry.initialChips > 0).ToArray();
+        int button = System.Array.FindIndex(fundedSeats, entry => entry.seat == buttonIndex);
+        int actor = System.Array.FindIndex(fundedSeats, entry => entry.seat == seat);
+        if (button < 0 || actor < 0) return -1;
+
+        // Count back from BU so CO, HJ and MP keep their meaning at shorter tables.
+        return (button - actor + fundedSeats.Length) % fundedSeats.Length;
+    }
+
+    internal bool TryGetChartSpot(Player player, out Player threeBettor, out int openSize)
+    {
+        threeBettor = null;
+        openSize = 0;
+        if (handRecord == null) return false;
+
+        int actorSeat = seatOrder.IndexOf(player.GetComponentInParent<Seat>());
+        int currentWager = bigBlind;
+        foreach (var action in handRecord.actions)
+        {
+            if (action.street != Street.Preflop) return false;
+            if (action.action == ActionType.Fold) continue;
+            if (action.committed <= currentWager) return false; // Limp, call or check.
+            if (openSize == 0)
+            {
+                if (action.seat != actorSeat || action.action != ActionType.Raise) return false;
+                openSize = action.committed;
+            }
+            else
+            {
+                if (threeBettor != null || action.action != ActionType.Raise) return false;
+                threeBettor = GetPlayerAtSeat(seatOrder[action.seat]);
+                if (threeBettor == null || !threeBettor.canPlay) return false;
+            }
+            currentWager = action.committed;
+        }
+        return openSize == 0 || threeBettor != null;
+    }
+
     public Player BigBlindPlayer => bbIndex >= 0 && bbIndex < seatOrder.Count
         ? GetPlayerAtSeat(seatOrder[bbIndex])
         : null;

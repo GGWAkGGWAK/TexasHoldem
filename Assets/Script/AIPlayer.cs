@@ -115,6 +115,9 @@ public class AIPlayer : MonoBehaviour
         int ownRaiseTo = playerComponent.contributedThisRound + playerComponent.playerChip;
         effectiveRaiseTo = Mathf.Min(effectiveRaiseTo, ownRaiseTo);
         bool canRaise = gm.CanIncreaseBet(playerComponent) && effectiveRaiseTo > gm.beforeBettingChip;
+        if (preflop && TryChartAction(hole, opponents, callCost, canRaise, effectiveRaiseTo, ownRaiseTo, out var chartAction))
+            return chartAction;
+
         var rangePressure = opponents.ConvertAll(p => preflop
             ? (p.RangePressure > 0 ? 1f : 0f)
             : (useActionRanges ? p.RangePressure : 0f));
@@ -215,6 +218,51 @@ public class AIPlayer : MonoBehaviour
         }
 
         return PassiveAction(callCost, adjustedEquity, potOdds, roll);
+    }
+
+    private bool TryChartAction(List<CardData> hole, List<Player> opponents, int callCost, bool canRaise,
+        int effectiveRaiseTo, int ownRaiseTo, out AIAction action)
+    {
+        action = default;
+        int position = gm.PreflopChartPosition(playerComponent);
+        if (position < 0 || position >= PreflopCharts.PositionCount || gm.bigBlind <= 0
+            || !gm.TryGetChartSpot(playerComponent, out var threeBettor, out int openSize))
+            return false;
+
+        int ownStack = playerComponent.playerChip + playerComponent.contributedThisHand;
+        int opponentStack = 0;
+        foreach (var opponent in opponents)
+            if (threeBettor == null || opponent == threeBettor)
+                opponentStack = Mathf.Max(opponentStack, opponent.playerChip + opponent.contributedThisHand);
+
+        double depth = Mathf.Min(ownStack, opponentStack) / (double)gm.bigBlind;
+        if (depth < 40 || depth > 100) return false;
+
+        char cell = PreflopCharts.HandAt(position, hole[0], hole[1]);
+        if (threeBettor == null)
+        {
+            if (!canRaise) return false;
+            int target = position == 0 ? gm.bigBlind * 2 + gm.bigBlind / 2 : gm.bigBlind * 3;
+            action = cell == '.' ? new AIAction(ActionType.Fold, 0)
+                : AggressiveAction(target, effectiveRaiseTo, ownRaiseTo);
+            return true;
+        }
+
+        int opponentPosition = gm.PreflopChartPosition(threeBettor);
+        // SB and BB are before every chart position after the flop.
+        bool inPosition = opponentPosition < 0 || position < opponentPosition;
+        var response = PreflopCharts.AgainstThreeBet(position, cell, depth, inPosition,
+            opponentPosition == 0, gm.beforeBettingChip < 3L * openSize);
+        if (!response.HasValue || (response == ActionType.Raise && !canRaise)) return false;
+
+        if (response == ActionType.Raise)
+        {
+            int target = Mathf.RoundToInt(gm.beforeBettingChip * (inPosition ? 2.2f : 2.5f));
+            action = AggressiveAction(target, effectiveRaiseTo, ownRaiseTo);
+        }
+        else
+            action = new AIAction(response.Value, response == ActionType.Call ? callCost : 0);
+        return true;
     }
 
     private AIAction AggressiveAction(int target, int effectiveRaiseTo, int ownRaiseTo)
